@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import os
 import re
 import sqlite3
@@ -20,42 +22,200 @@ HEADINGS = ("Student ID", "Full Name", "Gender", "Age", "Department", "Year", "P
 WIDTHS = (90, 150, 70, 50, 150, 70, 110, 190)
 
 
-class StudentApp(ctk.CTk):
+# ---------------------------------------------------------------- Database
+def get_connection():
+    """Open the database and make sure both tables exist."""
+    conn = sqlite3.connect(DB_FILE)
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS students (
+               student_id TEXT PRIMARY KEY,
+               name TEXT NOT NULL,
+               gender TEXT NOT NULL,
+               age INTEGER NOT NULL,
+               department TEXT NOT NULL,
+               year TEXT NOT NULL,
+               phone TEXT NOT NULL UNIQUE,
+               email TEXT NOT NULL UNIQUE
+           )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS users (
+               username TEXT PRIMARY KEY COLLATE NOCASE,
+               salt TEXT NOT NULL,
+               password_hash TEXT NOT NULL
+           )"""
+    )
+    conn.commit()
+    return conn
+
+
+def hash_password(password, salt=None):
+    """Return (salt, hash). Passwords are never stored as plain text."""
+    salt = salt or os.urandom(16).hex()
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), bytes.fromhex(salt), 100_000).hex()
+    return salt, digest
+
+
+# ------------------------------------------------------------ Login window
+class LoginWindow(ctk.CTk):
     def __init__(self):
         super().__init__()
+        self.title("Login - Student Management System")
+        self.geometry("420x540")
+        self.resizable(False, False)
+        self.protocol("WM_DELETE_WINDOW", self.quit)
+
+        self.user = None          # set to the username after a successful login
+        self.conn = get_connection()
+
+        ctk.CTkLabel(self, text="Student Management System",
+                     font=ctk.CTkFont(size=22, weight="bold")).pack(pady=(30, 5))
+        ctk.CTkLabel(self, text="Please sign in to continue",
+                     text_color="gray").pack(pady=(0, 10))
+
+        self.tabs = ctk.CTkTabview(self, width=340, height=370)
+        self.tabs.pack(padx=20, pady=10)
+        login_tab = self.tabs.add("Login")
+        register_tab = self.tabs.add("Register")
+
+        # ---- Login tab
+        ctk.CTkLabel(login_tab, text="Username", anchor="w").pack(fill="x", padx=20, pady=(15, 2))
+        self.login_user = ctk.CTkEntry(login_tab, width=260)
+        self.login_user.pack(padx=20)
+        ctk.CTkLabel(login_tab, text="Password", anchor="w").pack(fill="x", padx=20, pady=(12, 2))
+        self.login_pass = ctk.CTkEntry(login_tab, width=260, show="*")
+        self.login_pass.pack(padx=20)
+
+        self.show_var = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(login_tab, text="Show password", variable=self.show_var,
+                        command=self.toggle_password).pack(anchor="w", padx=22, pady=12)
+        ctk.CTkButton(login_tab, text="Login", width=260, command=self.login
+                      ).pack(pady=10)
+        self.login_pass.bind("<Return>", lambda e: self.login())
+        self.login_user.bind("<Return>", lambda e: self.login_pass.focus())
+
+        # ---- Register tab
+        ctk.CTkLabel(register_tab, text="Choose a username", anchor="w"
+                     ).pack(fill="x", padx=20, pady=(10, 2))
+        self.reg_user = ctk.CTkEntry(register_tab, width=260)
+        self.reg_user.pack(padx=20)
+        ctk.CTkLabel(register_tab, text="Password", anchor="w"
+                     ).pack(fill="x", padx=20, pady=(10, 2))
+        self.reg_pass = ctk.CTkEntry(register_tab, width=260, show="*")
+        self.reg_pass.pack(padx=20)
+        ctk.CTkLabel(register_tab, text="Confirm password", anchor="w"
+                     ).pack(fill="x", padx=20, pady=(10, 2))
+        self.reg_confirm = ctk.CTkEntry(register_tab, width=260, show="*")
+        self.reg_confirm.pack(padx=20)
+        ctk.CTkButton(register_tab, text="Create Account", width=260,
+                      command=self.register).pack(pady=20)
+
+        self.login_user.focus()
+
+    def toggle_password(self):
+        self.login_pass.configure(show="" if self.show_var.get() else "*")
+
+    def login(self):
+        username = self.login_user.get().strip()
+        password = self.login_pass.get()
+        if not username or not password:
+            messagebox.showwarning("Missing Information",
+                                   "Please enter both username and password.")
+            return
+        row = self.conn.execute(
+            "SELECT username, salt, password_hash FROM users WHERE username = ?",
+            (username,)).fetchone()
+        if row is None or not hmac.compare_digest(
+                hash_password(password, row[1])[1], row[2]):
+            messagebox.showerror("Login Failed", "Incorrect username or password.")
+            self.login_pass.delete(0, "end")
+            return
+        self.user = row[0]
+        self.quit()   # ends this window's mainloop; main() then opens the app
+
+    def register(self):
+        username = self.reg_user.get().strip()
+        password = self.reg_pass.get()
+        confirm = self.reg_confirm.get()
+
+        if not username or not password or not confirm:
+            messagebox.showwarning("Missing Information", "Please fill in all fields.")
+            return
+        if len(username) < 3:
+            messagebox.showwarning("Invalid Username",
+                                   "Username must be at least 3 characters.")
+            return
+        if len(password) < 4:
+            messagebox.showwarning("Weak Password",
+                                   "Password must be at least 4 characters.")
+            return
+        if password != confirm:
+            messagebox.showwarning("Password Mismatch", "The passwords do not match.")
+            return
+        if self.conn.execute("SELECT 1 FROM users WHERE username = ?",
+                             (username,)).fetchone():
+            messagebox.showerror("Duplicate Username",
+                                 f"The username '{username}' is already taken.")
+            return
+
+        salt, digest = hash_password(password)
+        self.conn.execute("INSERT INTO users VALUES (?, ?, ?)", (username, salt, digest))
+        self.conn.commit()
+        messagebox.showinfo("Success", "Account created! You can now log in.")
+
+        for entry in (self.reg_user, self.reg_pass, self.reg_confirm):
+            entry.delete(0, "end")
+        self.tabs.set("Login")
+        self.login_user.delete(0, "end")
+        self.login_user.insert(0, username)
+        self.login_pass.focus()
+
+
+# ------------------------------------------------------------ Main window
+class StudentApp(ctk.CTk):
+    def __init__(self, username):
+        super().__init__()
         self.title("Student Management System")
-        self.geometry("1250x680")
-        self.minsize(1100, 620)
+        self.geometry("1250x720")
+        self.minsize(1100, 660)
+        self.protocol("WM_DELETE_WINDOW", self.quit)
 
-        self.setup_database()
+        self.username = username
+        self.logged_out = False
+        self.conn = get_connection()
+
         self.grid_columnconfigure(1, weight=1)
-        self.grid_rowconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
 
+        self.build_topbar()
         self.build_form()
         self.build_table()
         self.load_records()
 
-    # ------------------------------------------------------------------ DB
-    def setup_database(self):
-        self.conn = sqlite3.connect(DB_FILE)
-        self.conn.execute(
-            """CREATE TABLE IF NOT EXISTS students (
-                   student_id TEXT PRIMARY KEY,
-                   name TEXT NOT NULL,
-                   gender TEXT NOT NULL,
-                   age INTEGER NOT NULL,
-                   department TEXT NOT NULL,
-                   year TEXT NOT NULL,
-                   phone TEXT NOT NULL UNIQUE,
-                   email TEXT NOT NULL UNIQUE
-               )"""
-        )
-        self.conn.commit()
+    # ------------------------------------------------------------- Top bar
+    def build_topbar(self):
+        bar = ctk.CTkFrame(self, corner_radius=12)
+        bar.grid(row=0, column=0, columnspan=2, padx=15, pady=(15, 0), sticky="ew")
+        bar.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(bar, text="Student Management System",
+                     font=ctk.CTkFont(size=18, weight="bold")
+                     ).grid(row=0, column=0, padx=20, pady=12, sticky="w")
+        ctk.CTkLabel(bar, text=f"Logged in as: {self.username}"
+                     ).grid(row=0, column=1, padx=10)
+        ctk.CTkButton(bar, text="Logout", width=90, fg_color="gray40",
+                      hover_color="gray30", command=self.logout
+                      ).grid(row=0, column=2, padx=(0, 15))
+
+    def logout(self):
+        if messagebox.askyesno("Logout", "Are you sure you want to log out?"):
+            self.logged_out = True
+            self.quit()
 
     # ---------------------------------------------------------------- Form
     def build_form(self):
         form = ctk.CTkFrame(self, corner_radius=12)
-        form.grid(row=0, column=0, padx=(15, 7), pady=15, sticky="ns")
+        form.grid(row=1, column=0, padx=(15, 7), pady=15, sticky="ns")
 
         ctk.CTkLabel(form, text="Student Details",
                      font=ctk.CTkFont(size=20, weight="bold")
@@ -83,7 +243,6 @@ class StudentApp(ctk.CTk):
             widget.grid(row=i, column=1, padx=(0, 20), pady=7)
             self.fields[key] = widget
 
-        # Buttons (2 x 2 grid + clear)
         btns = ctk.CTkFrame(form, fg_color="transparent")
         btns.grid(row=9, column=0, columnspan=2, padx=20, pady=(20, 20))
         ctk.CTkButton(btns, text="Add", width=100, command=self.add_student
@@ -100,11 +259,10 @@ class StudentApp(ctk.CTk):
     # --------------------------------------------------------------- Table
     def build_table(self):
         right = ctk.CTkFrame(self, corner_radius=12)
-        right.grid(row=0, column=1, padx=(7, 15), pady=15, sticky="nsew")
+        right.grid(row=1, column=1, padx=(7, 15), pady=15, sticky="nsew")
         right.grid_columnconfigure(0, weight=1)
         right.grid_rowconfigure(1, weight=1)
 
-        # Search bar
         bar = ctk.CTkFrame(right, fg_color="transparent")
         bar.grid(row=0, column=0, columnspan=2, padx=15, pady=15, sticky="ew")
         bar.grid_columnconfigure(0, weight=1)
@@ -118,7 +276,6 @@ class StudentApp(ctk.CTk):
                       hover_color="gray30", command=self.show_all
                       ).grid(row=0, column=2)
 
-        # Treeview styling to match dark theme
         style = ttk.Style()
         style.theme_use("default")
         style.configure("Treeview", background="#2b2b2b", foreground="white",
@@ -297,8 +454,35 @@ class StudentApp(ctk.CTk):
     def show_all(self):
         self.search_entry.delete(0, "end")
         self.load_records()
+# mannual addition
+def safe_destroy(win):
+    """Cancel pending timers before closing, to avoid the harmless warnings."""
+    for after_id in win.tk.call("after", "info"):
+        try:
+            win.after_cancel(after_id)
+        except Exception:
+            pass
+    win.destroy()
+# -------------------------------------------------------------------- Main
+def main():
+    """Login -> main app -> (logout returns to login, closing the window exits)."""
+    while True:
+        login = LoginWindow()
+        login.mainloop()
+        user = login.user
+        login.conn.close()
+        safe_destroy(login)
+        if not user:          # window was closed without logging in
+            break
+
+        app = StudentApp(user)
+        app.mainloop()
+        logged_out = app.logged_out
+        app.conn.close()
+        safe_destroy(app)
+        if not logged_out:    # window was closed with the X button
+            break
 
 
 if __name__ == "__main__":
-    app = StudentApp()
-    app.mainloop()
+    main()
