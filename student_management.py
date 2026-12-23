@@ -3,6 +3,7 @@ import hmac
 import os
 import re
 import sqlite3
+import unicodedata
 from tkinter import ttk, messagebox
 
 import customtkinter as ctk
@@ -19,7 +20,33 @@ YEARS = ["Year 1", "Year 2", "Year 3", "Year 4", "Year 5"]
 
 COLUMNS = ("id", "name", "gender", "age", "department", "year", "phone", "email")
 HEADINGS = ("Student ID", "Full Name", "Gender", "Age", "Department", "Year", "Phone", "Email")
-WIDTHS = (90, 150, 70, 50, 150, 70, 110, 190)
+WIDTHS = (100, 130, 60, 40, 130, 60, 100, 160)
+
+MIN_AGE = 16
+# Student ID like NSR/0124/16 = faculty letters / 4 digits / year the student started
+ID_PATTERN = r"[A-Z]{2,4}/\d{4}/\d{2}"
+
+
+# ----------------------------------------------------------------- Helpers
+def valid_name(name):
+    """Letters (any language), spaces, hyphens, apostrophes and periods only."""
+    if len(name) < 2:
+        return False
+    if unicodedata.category(name[0])[0] != "L":   # must start with a letter
+        return False
+    for ch in name:
+        is_letter = unicodedata.category(ch)[0] in ("L", "M")
+        if not (is_letter or ch in " -'."):
+            return False
+    return True
+
+
+def hash_password(password, salt=None):
+    """Return (salt, hash). Passwords are never stored as plain text."""
+    salt = salt or os.urandom(16).hex()
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), bytes.fromhex(salt), 100_000).hex()
+    return salt, digest
 
 
 # ---------------------------------------------------------------- Database
@@ -47,14 +74,6 @@ def get_connection():
     )
     conn.commit()
     return conn
-
-
-def hash_password(password, salt=None):
-    """Return (salt, hash). Passwords are never stored as plain text."""
-    salt = salt or os.urandom(16).hex()
-    digest = hashlib.pbkdf2_hmac(
-        "sha256", password.encode("utf-8"), bytes.fromhex(salt), 100_000).hex()
-    return salt, digest
 
 
 # ------------------------------------------------------------ Login window
@@ -185,6 +204,11 @@ class StudentApp(ctk.CTk):
         self.logged_out = False
         self.conn = get_connection()
 
+        # Sorting state: which column, and whether it is reversed
+        self.sort_col = None
+        self.sort_reverse = False
+        self.current_rows = []    # rows currently shown (all records or search results)
+
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(1, weight=1)
 
@@ -236,7 +260,8 @@ class StudentApp(ctk.CTk):
             ctk.CTkLabel(form, text=label, anchor="w").grid(
                 row=i, column=0, padx=(20, 10), pady=7, sticky="w")
             if kind == "entry":
-                widget = ctk.CTkEntry(form, width=210)
+                hint = "e.g. NSR/0124/16" if key == "id" else None
+                widget = ctk.CTkEntry(form, width=210, placeholder_text=hint)
             else:
                 widget = ctk.CTkComboBox(form, values=values, width=210, state="readonly")
                 widget.set("")
@@ -267,7 +292,7 @@ class StudentApp(ctk.CTk):
         bar.grid(row=0, column=0, columnspan=2, padx=15, pady=15, sticky="ew")
         bar.grid_columnconfigure(0, weight=1)
         self.search_entry = ctk.CTkEntry(
-            bar, placeholder_text="Search by Student ID, name or department...")
+            bar, placeholder_text="Search by Student ID, name, department or year...")
         self.search_entry.grid(row=0, column=0, padx=(0, 10), sticky="ew")
         self.search_entry.bind("<Return>", lambda e: self.search())
         ctk.CTkButton(bar, text="Search", width=90, command=self.search
@@ -290,17 +315,21 @@ class StudentApp(ctk.CTk):
         self.tree = ttk.Treeview(right, columns=COLUMNS, show="headings",
                                  selectmode="extended")
         for col, head, w in zip(COLUMNS, HEADINGS, WIDTHS):
-            self.tree.heading(col, text=head)
-            self.tree.column(col, width=w, anchor="center")
-        self.tree.grid(row=1, column=0, padx=(15, 0), pady=(0, 15), sticky="nsew")
+            # clicking a heading sorts by that column
+            self.tree.heading(col, text=head, command=lambda c=col: self.sort_by(c))
+            # minwidth stops columns shrinking, so the scrollbar appears when space is short
+            self.tree.column(col, width=w, minwidth=w, anchor="center")
+        self.tree.grid(row=1, column=0, padx=(15, 0), pady=0, sticky="nsew")
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
 
-        sb = ctk.CTkScrollbar(right, command=self.tree.yview)
-        sb.grid(row=1, column=1, padx=(0, 15), pady=(0, 15), sticky="ns")
-        self.tree.configure(yscrollcommand=sb.set)
+        vsb = ctk.CTkScrollbar(right, command=self.tree.yview)
+        vsb.grid(row=1, column=1, padx=(0, 15), pady=0, sticky="ns")
+        hsb = ctk.CTkScrollbar(right, orientation="horizontal", command=self.tree.xview)
+        hsb.grid(row=2, column=0, padx=(15, 0), pady=(5, 5), sticky="ew")
+        self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
 
         self.count_label = ctk.CTkLabel(right, text="", anchor="w")
-        self.count_label.grid(row=2, column=0, columnspan=2, padx=15, pady=(0, 10), sticky="w")
+        self.count_label.grid(row=3, column=0, columnspan=2, padx=15, pady=(0, 10), sticky="w")
 
     # ------------------------------------------------------------- Helpers
     def get_data(self):
@@ -315,10 +344,34 @@ class StudentApp(ctk.CTk):
         self.tree.selection_remove(self.tree.selection())
 
     def fill_table(self, rows):
+        """Show rows in the table, sorted if the user clicked a column heading."""
+        self.current_rows = list(rows)
+        shown = self.current_rows
+        if self.sort_col:
+            idx = COLUMNS.index(self.sort_col)
+            if self.sort_col == "age":
+                key = lambda r: r[idx]                 # sort ages as numbers
+            else:
+                key = lambda r: str(r[idx]).lower()    # sort text ignoring case
+            shown = sorted(self.current_rows, key=key, reverse=self.sort_reverse)
         self.tree.delete(*self.tree.get_children())
-        for r in rows:
+        for r in shown:
             self.tree.insert("", "end", values=r)
-        self.count_label.configure(text=f"Records shown: {len(rows)}")
+        self.count_label.configure(text=f"Records shown: {len(shown)}")
+
+    def sort_by(self, col):
+        """Click once to sort A-Z (or low-high); click again to reverse."""
+        if self.sort_col == col:
+            self.sort_reverse = not self.sort_reverse
+        else:
+            self.sort_col = col
+            self.sort_reverse = False
+        for c, head in zip(COLUMNS, HEADINGS):
+            arrow = ""
+            if c == self.sort_col:
+                arrow = " \u25bc" if self.sort_reverse else " \u25b2"
+            self.tree.heading(c, text=head + arrow)
+        self.fill_table(self.current_rows)
 
     def load_records(self):
         rows = self.conn.execute(
@@ -345,8 +398,11 @@ class StudentApp(ctk.CTk):
         empty = [labels[k] for k, v in d.items() if not v]
         if empty:
             return "Please fill in all required fields:\n- " + "\n- ".join(empty)
-        if not (d["age"].isdigit() and 5 <= int(d["age"]) <= 100):
-            return "Age must be a number between 5 and 100."
+        if not valid_name(d["name"]):
+            return ("Full Name can only contain letters, spaces, hyphens, "
+                    "apostrophes and periods (no numbers).")
+        if not (d["age"].isdigit() and MIN_AGE <= int(d["age"]) <= 100):
+            return f"Age must be a number between {MIN_AGE} and 100."
         if not re.fullmatch(r"\+?\d{7,15}", d["phone"]):
             return "Phone must contain 7 to 15 digits (a leading + is allowed)."
         if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", d["email"]):
@@ -374,6 +430,17 @@ class StudentApp(ctk.CTk):
         error = self.validate(d)
         if error:
             messagebox.showwarning("Validation Error", error)
+            return
+        # The ID format is checked only when adding, so older records
+        # with a different ID style can still be updated later.
+        d["id"] = d["id"].upper()
+        if not re.fullmatch(ID_PATTERN, d["id"]):
+            messagebox.showwarning(
+                "Invalid Student ID",
+                "Student ID must look like NSR/0124/16:\n"
+                "- 2 to 4 letters (faculty code)\n"
+                "- 4 digits\n"
+                "- 2 digits (the year the student started)")
             return
         dup = self.duplicate_message(d)
         if dup:
@@ -443,8 +510,9 @@ class StudentApp(ctk.CTk):
         like = f"%{keyword}%"
         rows = self.conn.execute(
             "SELECT student_id, name, gender, age, department, year, phone, email "
-            "FROM students WHERE student_id LIKE ? OR name LIKE ? OR department LIKE ? "
-            "ORDER BY student_id", (like, like, like)).fetchall()
+            "FROM students WHERE student_id LIKE ? OR name LIKE ? "
+            "OR department LIKE ? OR year LIKE ? ORDER BY student_id",
+            (like, like, like, like)).fetchall()
         if not rows:
             messagebox.showinfo("No Results",
                                 f"No matching record found for '{keyword}'.")
@@ -454,15 +522,8 @@ class StudentApp(ctk.CTk):
     def show_all(self):
         self.search_entry.delete(0, "end")
         self.load_records()
-# mannual addition
-def safe_destroy(win):
-    """Cancel pending timers before closing, to avoid the harmless warnings."""
-    for after_id in win.tk.call("after", "info"):
-        try:
-            win.after_cancel(after_id)
-        except Exception:
-            pass
-    win.destroy()
+
+
 # -------------------------------------------------------------------- Main
 def main():
     """Login -> main app -> (logout returns to login, closing the window exits)."""
@@ -471,7 +532,7 @@ def main():
         login.mainloop()
         user = login.user
         login.conn.close()
-        safe_destroy(login)
+        login.destroy()
         if not user:          # window was closed without logging in
             break
 
@@ -479,7 +540,7 @@ def main():
         app.mainloop()
         logged_out = app.logged_out
         app.conn.close()
-        safe_destroy(app)
+        app.destroy()
         if not logged_out:    # window was closed with the X button
             break
 
